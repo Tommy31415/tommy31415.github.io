@@ -2,7 +2,7 @@
 layout: post
 title: Send mail using Graph Api
 date: 2026-12-11
-categories: GraphAPI Enta mail
+categories: GraphAPI Entra mail
 ---
 ## Send mail using Graph API 
 
