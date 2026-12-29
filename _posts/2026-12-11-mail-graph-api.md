@@ -7,29 +7,32 @@ categories: GraphAPI Entra mail
 ## Send mail using Graph API 
 
 ```csharp
-// OutlookWebMailService.cs
+// =====================================================================================
+// OutlookWebMailService.cs  -  COMPLETE FILE, add it to the project as-is
 // .NET Framework 4.8, C# 7.3
 //
-// NuGet packages:
-//   Microsoft.Identity.Client          (MSAL.NET)
-//   Microsoft.Identity.Client.Broker   (WAM - Windows sign-in / SSO)
+// Creates an email DRAFT through Microsoft Graph and opens it in Outlook on the web,
+// where the user reviews it and clicks Send. Replaces the old Outlook Interop code.
+//
+//   DraftEmail.FromMailbox = null / empty      -> draft in the user's OWN mailbox (Drafts)
+//   DraftEmail.FromMailbox = "dzial@firma.pl"  -> draft in the SHARED mailbox's Drafts
+//
+// ---------------------------------------------------------------- NuGet packages
+//   Microsoft.Identity.Client
+//   Microsoft.Identity.Client.Broker
 //   Newtonsoft.Json
 //
-// Entra app registration (already done):
-//   - Platform "Mobile and desktop applications" with redirect URI
-//       ms-appx-web://microsoft.aad.brokerplugin/{client-id}
-//   - Delegated Microsoft Graph permission: Mail.ReadWrite (admin consent granted)
+// ---------------------------------------------------------------- Entra app registration
+//   Platform: Mobile and desktop applications
+//     Redirect URI: ms-appx-web://microsoft.aad.brokerplugin/{client-id}
+//   Microsoft Graph, Delegated permissions (admin consent granted):
+//     Mail.ReadWrite          - drafts in the user's own mailbox
+//     Mail.ReadWrite.Shared   - drafts in shared mailboxes
 //
-// Exchange (already done):
-//   - Users have Send As on the department shared mailbox
-//   - MessageCopyForSentAsEnabled = true on the shared mailbox
-//
-// Flow:
-//   1. Sign the user in silently with their Windows account (WAM).
-//   2. Create a draft in the USER'S mailbox with From = shared mailbox.
-//   3. Add attachments (small ones directly, large ones via upload session).
-//   4. Return the draft's webLink, which the app opens in the browser (Outlook on the web).
-//   5. The user reviews the message and clicks Send.
+// ---------------------------------------------------------------- Exchange (per shared mailbox)
+//   Full Access  - user can create drafts in the shared mailbox
+//   Send As      - user can send as the shared mailbox
+// =====================================================================================
 
 using System;
 using System.Collections.Generic;
@@ -47,16 +50,36 @@ using Newtonsoft.Json.Linq;
 
 namespace MyApp.Mail
 {
+    /// <summary>The email to prepare. Replaces the properties previously set on Outlook.MailItem.</summary>
     public sealed class DraftEmail
     {
-        /// <summary>Shared mailbox address, e.g. sprzedaz@firma.pl. Null/empty = send from the user's own mailbox.</summary>
+        /// <summary>Shared mailbox address (e.g. sprzedaz@firma.pl). Null or empty = user's own mailbox.</summary>
         public string FromMailbox { get; set; }
+
         public IList<string> To { get; set; } = new List<string>();
         public IList<string> Cc { get; set; } = new List<string>();
         public IList<string> Bcc { get; set; } = new List<string>();
         public string Subject { get; set; }
-        public string HtmlBody { get; set; }
+        public string Body { get; set; }
+
+        /// <summary>false = plain text (old BodyFormat = olFormatPlain), true = HTML.</summary>
+        public bool IsHtml { get; set; }
+
+        /// <summary>Full paths of files to attach.</summary>
         public IList<string> AttachmentPaths { get; set; } = new List<string>();
+    }
+
+    /// <summary>How to open a draft that lives in a SHARED mailbox. Set in App.config (SharedDraftLinkMode).</summary>
+    public enum SharedDraftLinkMode
+    {
+        /// <summary>Standard compose link (the one used for the personal mailbox).</summary>
+        Compose,
+        /// <summary>Compose link inside the shared mailbox context: /mail/{shared}/deeplink/compose/...</summary>
+        ComposeInMailbox,
+        /// <summary>Graph webLink (read view; user clicks the pencil / "Continue editing").</summary>
+        WebLink,
+        /// <summary>Opens the shared mailbox in Outlook on the web; user opens the draft from Drafts.</summary>
+        MailboxOnly
     }
 
     public sealed class GraphRequestException : Exception
@@ -73,29 +96,38 @@ namespace MyApp.Mail
     }
 
     /// <summary>
-    /// Create ONE instance per application (e.g. in App.xaml.cs) and reuse it,
-    /// so MSAL can reuse the signed-in account and cached tokens.
+    /// Create ONE instance for the whole application (see App.xaml.cs) and reuse it,
+    /// so the signed-in account and tokens are reused.
     /// </summary>
     public sealed class OutlookWebMailService
     {
-        private static readonly string[] Scopes = { "Mail.ReadWrite" };
-        private const string GraphBase = "https://graph.microsoft.com/v1.0";
+        private static readonly string[] Scopes = { "Mail.ReadWrite", "Mail.ReadWrite.Shared" };
 
-        // Graph limit for attaching a file in a single request is 3 MB.
+        private const string GraphBase = "https://graph.microsoft.com/v1.0";
+        private const string OutlookWebBase = "https://outlook.office.com/mail";
+
+        // Graph limit for adding a file in one request is 3 MB; larger files use an upload session.
         private const long SmallAttachmentLimit = 3L * 1024 * 1024;
 
-        // Upload-session chunks must be a multiple of 320 KiB and at most 60 MiB.
+        // Upload-session chunks must be a multiple of 320 KiB.
         private const int UploadChunkSize = 320 * 1024 * 10; // 3.125 MiB
 
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
 
         private readonly IPublicClientApplication _msal;
+        private readonly SharedDraftLinkMode _sharedLinkMode;
 
         /// <param name="clientId">Application (client) ID from Entra.</param>
         /// <param name="tenantId">Directory (tenant) ID from Entra.</param>
-        /// <param name="parentWindowHandle">Returns the HWND of the main window (needed by the WAM sign-in dialog).</param>
-        public OutlookWebMailService(string clientId, string tenantId, Func<IntPtr> parentWindowHandle)
+        /// <param name="parentWindowHandle">Returns the HWND of the main window (for the sign-in dialog).</param>
+        /// <param name="sharedLinkMode">How to open drafts created in a shared mailbox.</param>
+        public OutlookWebMailService(
+            string clientId,
+            string tenantId,
+            Func<IntPtr> parentWindowHandle,
+            SharedDraftLinkMode sharedLinkMode = SharedDraftLinkMode.Compose)
         {
+            _sharedLinkMode = sharedLinkMode;
             _msal = PublicClientApplicationBuilder.Create(clientId)
                 .WithTenantId(tenantId)
                 .WithBroker(new BrokerOptions(BrokerOptions.OperatingSystems.Windows))
@@ -103,54 +135,120 @@ namespace MyApp.Mail
                 .Build();
         }
 
+        // =============================================================== PUBLIC API
+
         /// <summary>
-        /// Creates the draft (with attachments) and returns the Outlook on the web link to it.
+        /// Creates the draft (with attachments) and opens it in Outlook on the web.
+        /// Same role as the old: item = ...; item.Display(false);
         /// </summary>
+        public async Task CreateAndOpenDraftAsync(DraftEmail email)
+        {
+            string link = await CreateDraftAsync(email);
+            OpenInBrowser(link);
+        }
+
+        /// <summary>Creates the draft (with attachments) and returns the link to open it.</summary>
         public async Task<string> CreateDraftAsync(DraftEmail email)
         {
             if (email == null) throw new ArgumentNullException(nameof(email));
 
             string token = await GetAccessTokenAsync();
+            bool isShared = !string.IsNullOrWhiteSpace(email.FromMailbox);
+            string mailboxUrl = MailboxUrl(email.FromMailbox);
 
             var message = new JObject
             {
                 ["subject"] = email.Subject ?? string.Empty,
                 ["body"] = new JObject
                 {
-                    ["contentType"] = "HTML",
-                    ["content"] = email.HtmlBody ?? string.Empty
+                    ["contentType"] = email.IsHtml ? "HTML" : "Text",
+                    ["content"] = email.Body ?? string.Empty
                 },
                 ["toRecipients"] = ToRecipients(email.To),
                 ["ccRecipients"] = ToRecipients(email.Cc),
                 ["bccRecipients"] = ToRecipients(email.Bcc)
             };
 
-            // Option A: draft lives in the user's mailbox, From = shared mailbox (Send As).
-            if (!string.IsNullOrWhiteSpace(email.FromMailbox))
+            if (isShared)
             {
                 message["from"] = ToRecipient(email.FromMailbox);
             }
 
-            JObject draft = await SendJsonAsync(HttpMethod.Post, GraphBase + "/me/messages", message, token);
-
+            // 1. Create the draft in the selected mailbox's Drafts folder
+            JObject draft = await SendJsonAsync(HttpMethod.Post, mailboxUrl + "/messages", message, token);
             string messageId = (string)draft["id"];
             string webLink = (string)draft["webLink"];
 
+            // 2. Add attachments
             foreach (string path in email.AttachmentPaths ?? Enumerable.Empty<string>())
             {
-                await AddAttachmentAsync(messageId, path, token);
+                await AddAttachmentAsync(mailboxUrl, messageId, path, token);
             }
 
-            return webLink;
+            // 3. Build the link that opens it in Outlook on the web
+            return BuildOpenLink(email.FromMailbox, messageId, webLink);
         }
 
-        /// <summary>Opens the link in the user's default browser.</summary>
+        /// <summary>
+        /// Returns true if the current user can create drafts in the given shared mailbox
+        /// (i.e. has Full Access). Use it to filter the mailbox list or show a clear message.
+        /// </summary>
+        public async Task<bool> CanUseMailboxAsync(string sharedMailbox)
+        {
+            if (string.IsNullOrWhiteSpace(sharedMailbox)) return true; // own mailbox
+
+            string token = await GetAccessTokenAsync();
+            using (var request = new HttpRequestMessage(HttpMethod.Get,
+                MailboxUrl(sharedMailbox) + "/mailFolders/drafts?$select=id"))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                using (HttpResponseMessage response = await Http.SendAsync(request))
+                {
+                    return response.IsSuccessStatusCode;
+                }
+            }
+        }
+
         public static void OpenInBrowser(string url)
         {
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
 
-        // ---------------------------------------------------------------- auth
+        // =============================================================== LINKS
+
+        private string BuildOpenLink(string sharedMailbox, string messageId, string webLink)
+        {
+            string id = Uri.EscapeDataString(messageId);
+            string composeQuery = "/deeplink/compose/" + id + "?ItemID=" + id + "&exvsurl=1";
+
+            // Own mailbox: compose link opens the draft in edit mode with the Send button.
+            if (string.IsNullOrWhiteSpace(sharedMailbox))
+            {
+                return OutlookWebBase + composeQuery;
+            }
+
+            string mailbox = Uri.EscapeDataString(sharedMailbox.Trim());
+            switch (_sharedLinkMode)
+            {
+                case SharedDraftLinkMode.ComposeInMailbox:
+                    return OutlookWebBase + "/" + mailbox + composeQuery;
+                case SharedDraftLinkMode.WebLink:
+                    return webLink;
+                case SharedDraftLinkMode.MailboxOnly:
+                    return OutlookWebBase + "/" + mailbox + "/";
+                default:
+                    return OutlookWebBase + composeQuery;
+            }
+        }
+
+        private static string MailboxUrl(string sharedMailbox)
+        {
+            return string.IsNullOrWhiteSpace(sharedMailbox)
+                ? GraphBase + "/me"
+                : GraphBase + "/users/" + Uri.EscapeDataString(sharedMailbox.Trim());
+        }
+
+        // =============================================================== AUTH
 
         private async Task<string> GetAccessTokenAsync()
         {
@@ -159,30 +257,26 @@ namespace MyApp.Mail
 
             try
             {
-                // Normally succeeds without any UI: uses the Windows (Entra-joined) account.
-                AuthenticationResult result = await _msal
-                    .AcquireTokenSilent(Scopes, account)
-                    .ExecuteAsync();
+                // Normally silent: uses the Windows (Entra) account.
+                AuthenticationResult result = await _msal.AcquireTokenSilent(Scopes, account).ExecuteAsync();
                 return result.AccessToken;
             }
             catch (MsalUiRequiredException)
             {
-                // First run, MFA, consent, password change, etc.
-                AuthenticationResult result = await _msal
-                    .AcquireTokenInteractive(Scopes)
-                    .ExecuteAsync();
+                // First run, MFA, consent, password change...
+                AuthenticationResult result = await _msal.AcquireTokenInteractive(Scopes).ExecuteAsync();
                 return result.AccessToken;
             }
         }
 
-        // ---------------------------------------------------------- attachments
+        // =============================================================== ATTACHMENTS
 
-        private async Task AddAttachmentAsync(string messageId, string path, string token)
+        private async Task AddAttachmentAsync(string mailboxUrl, string messageId, string path, string token)
         {
             var file = new FileInfo(path);
             if (!file.Exists) throw new FileNotFoundException("Attachment not found.", path);
 
-            string attachmentsUrl = GraphBase + "/me/messages/" + Uri.EscapeDataString(messageId) + "/attachments";
+            string attachmentsUrl = mailboxUrl + "/messages/" + Uri.EscapeDataString(messageId) + "/attachments";
 
             if (file.Length < SmallAttachmentLimit)
             {
@@ -196,7 +290,7 @@ namespace MyApp.Mail
                 return;
             }
 
-            // Large file: upload session (up to 150 MB per attachment).
+            // Large file (up to 150 MB): upload session
             var sessionRequest = new JObject
             {
                 ["AttachmentItem"] = new JObject
@@ -222,7 +316,7 @@ namespace MyApp.Mail
 
                     using (var request = new HttpRequestMessage(HttpMethod.Put, uploadUrl))
                     {
-                        // NOTE: no Authorization header - the uploadUrl already contains the auth token.
+                        // No Authorization header here - uploadUrl already contains its own token.
                         request.Content = new ByteArrayContent(buffer, 0, read);
                         request.Content.Headers.ContentRange =
                             new ContentRangeHeaderValue(offset, offset + read - 1, file.Length);
@@ -254,7 +348,7 @@ namespace MyApp.Mail
             return total;
         }
 
-        // -------------------------------------------------------------- helpers
+        // =============================================================== HELPERS
 
         private static async Task<JObject> SendJsonAsync(HttpMethod method, string url, JObject payload, string token)
         {
@@ -301,46 +395,31 @@ namespace MyApp.Mail
 ## Example of usage
 
 ```csharp
-// UsageExample.cs - how to wire OutlookWebMailService into a WPF app (.NET Framework 4.8)
+// SendEmailExample.cs - shows what REPLACES the old Outlook Interop code
+// in the window / view model where the email was prepared.
 //
-// ---------------------------------------------------------------- App.config
-// <configuration>
-//   <appSettings>
-//     <add key="EntraClientId" value="00000000-0000-0000-0000-000000000000" />
-//     <add key="EntraTenantId" value="00000000-0000-0000-0000-000000000000" />
-//   </appSettings>
-// </configuration>
-// (Add a reference to System.Configuration for ConfigurationManager.)
+// OLD (remove):
+//   var outlook = new Outlook.Application();
+//   Outlook.MailItem item = (Outlook.MailItem)outlook.CreateItem(Outlook.OlItemType.olMailItem);
+//   item.To = "...";
+//   item.Subject = "...";
+//   item.BodyFormat = Outlook.OlBodyFormat.olFormatPlain;
+//   item.Body = "...";
+//   item.Attachments.Add(path);
+//   item.Display(false);
+//
+// NEW: build a DraftEmail and call App.Mail.CreateAndOpenDraftAsync (below).
 
 using System;
 using System.Collections.Generic;
-using System.Configuration;
 using System.Windows;
-using System.Windows.Interop;
 using MyApp.Mail;
 
 namespace MyApp
 {
-    public partial class App : Application
-    {
-        /// <summary>Single shared instance for the whole application.</summary>
-        public static OutlookWebMailService Mail { get; private set; }
-
-        protected override void OnStartup(StartupEventArgs e)
-        {
-            base.OnStartup(e);
-
-            Mail = new OutlookWebMailService(
-                ConfigurationManager.AppSettings["EntraClientId"],
-                ConfigurationManager.AppSettings["EntraTenantId"],
-                () => Current.MainWindow != null
-                    ? new WindowInteropHelper(Current.MainWindow).Handle
-                    : IntPtr.Zero);
-        }
-    }
-
     public partial class MainWindow : Window
     {
+        // Example: button click handler. Note "async void" - correct for WPF event handlers.
         private async void PrepareEmailButton_Click(object sender, RoutedEventArgs e)
         {
             var button = (FrameworkElement)sender;
@@ -349,17 +428,28 @@ namespace MyApp
             {
                 var email = new DraftEmail
                 {
-                    // Value selected by the user, e.g. from a ComboBox bound to the department mailbox list
+                    // Shared mailbox selected by the user (e.g. ComboBox), or null for own mailbox
                     FromMailbox = "sprzedaz@firma.pl",
+
                     To = new List<string> { "klient@example.com" },
                     Cc = new List<string>(),
                     Subject = "Raport miesięczny",
-                    HtmlBody = "<p>Dzień dobry,</p><p>w załączeniu raport.</p>",
+                    Body = "Dzień dobry,\r\n\r\nw załączeniu raport.\r\n\r\nPozdrawiam",
+                    IsHtml = false,                     // = old olFormatPlain
                     AttachmentPaths = new List<string> { @"C:\Temp\raport.pdf" }
                 };
 
-                string link = await App.Mail.CreateDraftAsync(email);
-                OutlookWebMailService.OpenInBrowser(link);   // user reviews and clicks Send in Outlook on the web
+                // Optional: clear message if the user has no Full Access to the shared mailbox
+                if (!await App.Mail.CanUseMailboxAsync(email.FromMailbox))
+                {
+                    MessageBox.Show(this,
+                        "You don't have access to mailbox " + email.FromMailbox + ". Please contact IT.",
+                        "Email", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                // = old item.Display(false): creates the draft and opens it in Outlook on the web
+                await App.Mail.CreateAndOpenDraftAsync(email);
             }
             catch (GraphRequestException ex)
             {
